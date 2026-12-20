@@ -1,5 +1,10 @@
+import os
+
 import duckdb
 
+CSV_GLOB = os.environ.get(
+    "CH_CSV_GLOB", "data/companies_house/BasicCompanyData-2026-12-19-part*_7.csv"
+)
 duckdb_con = duckdb.connect("data/processed/uk_regtech.duckdb")
 
 
@@ -9,7 +14,7 @@ def load_all_companies(duckdb_con):
     local_con.execute(f"""
                       CREATE OR REPLACE TABLE {table_name} AS
                       SELECT * FROM read_csv(
-                      'data/companies_house/BasicCompanyData-2026-12-19-part*_7.csv', 
+                      '{CSV_GLOB}', 
                       all_varchar=true,
                       null_padding=true,
                       strict_mode=false,

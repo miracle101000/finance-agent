@@ -18,9 +18,20 @@ QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
 COLLECTION_NAME = "companies_house_docs"
 TABLE_NAME = "companies_house_entities"
 EMBED_MODEL_ID = "BAAI/bge-small-en-v1.5"
+SPARSE_MODEL_ID = "Qdrant/bm25"
 
 
 qdrant = QdrantClient(url=QDRANT_URL)
+_sparse_model = None  # lazily loaded BM25 encoder (see search tool)
+
+
+def _ro_conn():
+    """Read-only DuckDB connection with filesystem access disabled — the
+    keyword blacklist below is belt; this is suspenders (blocks read_csv,
+    read_parquet, ATTACH paths, httpfs at engine level)."""
+    return duckdb.connect(
+        str(DB_PATH), read_only=True, config={"enable_external_access": "false"}
+    )
 
 
 @mcp.tool()
@@ -29,7 +40,7 @@ def inspect_companies_schema() -> str:
     Returns the table schema and 3 sample rows from `companies_house_entities`
     so the agent knows exact column names and data formats before writing SQL.
     """
-    with duckdb.connect(str(DB_PATH), read_only=True) as con:
+    with _ro_conn() as con:
         columns = con.execute(f"DESCRIBE {TABLE_NAME}").fetchall()
         sample = con.execute(f"SELECT * FROM {TABLE_NAME} LIMIT 3").fetchdf()
 
@@ -53,7 +64,10 @@ def query_companies_sql(sql_query: str) -> str:
     if not re.match(r"^(SELECT|WITH)\b", cleaned, re.IGNORECASE):
         return "ERROR: Only read-only SELECT queries are permitted."
 
-    forbidden = r"\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|ATTACH|COPY|CREATE)\b"
+    forbidden = (
+        r"\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|ATTACH|DETACH|COPY|CREATE"
+        r"|REPLACE|MERGE|EXPORT|IMPORT|INSTALL|LOAD|SET|CALL|CHECKPOINT|VACUUM)\b"
+    )
     if re.search(forbidden, cleaned, re.IGNORECASE):
         return "ERROR: Query contains forbidden write or DDL keywords."
 
@@ -61,7 +75,7 @@ def query_companies_sql(sql_query: str) -> str:
         cleaned = f"{cleaned} LIMIT 50"
 
     try:
-        with duckdb.connect(database=str(DB_PATH), read_only=True) as con:
+        with _ro_conn() as con:
             df = con.execute(cleaned).fetchdf()
             if df.empty:
                 return "Query executed successfully, but returned 0 rows."
@@ -78,10 +92,35 @@ def search_companies_house_docs(query: str, top_k: int = 4) -> str:
     """
     top_k = max(1, min(top_k, 8))
 
-    # Uses Qdrant's built-in fastembed integration—matching how you uploaded with models.Document
+    # Hybrid retrieval: dense semantic vector + BM25 sparse vector, fused with
+    # RRF. Sparse rescues lexical lookups (e.g. "section 1.15") that dense
+    # embeddings miss; dense keeps semantic recall. Server-side IDF via the
+    # collection's sparse Modifier.
+    global _sparse_model
+    if _sparse_model is None:
+        from fastembed import SparseTextEmbedding
+
+        _sparse_model = SparseTextEmbedding(SPARSE_MODEL_ID)
+    q_sparse = next(iter(_sparse_model.embed([query])))
+
     hits = qdrant.query_points(
         collection_name=COLLECTION_NAME,
-        query=models.Document(text=query, model=EMBED_MODEL_ID),
+        prefetch=[
+            models.Prefetch(
+                query=models.Document(text=query, model=EMBED_MODEL_ID),
+                using="dense",
+                limit=top_k * 4,
+            ),
+            models.Prefetch(
+                query=models.SparseVector(
+                    indices=q_sparse.indices.tolist(),
+                    values=q_sparse.values.tolist(),
+                ),
+                using="sparse",
+                limit=top_k * 4,
+            ),
+        ],
+        query=models.FusionQuery(fusion=models.Fusion.RRF),
         limit=top_k,
     ).points
 

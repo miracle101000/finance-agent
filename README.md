@@ -1,6 +1,8 @@
 # UK Regtech Finance Agent
 
-A local-first agentic stack over UK Companies House data: VLM-indexed PDFs in Qdrant + a 5.7M-row DuckDB warehouse, exposed through an MCP server and driven by a LangGraph agent on a local Ollama model. Fully observable (LangSmith) and containerized.
+**What it is:** a local-first compliance analyst over UK Companies House data. Compliance teams, regtech builders, and researchers ask plain-English questions — *"how many active companies are in London?"*, *"what does section 1.15 require?"* — and get answers grounded in a 5.7M-row company warehouse plus VLM-indexed regulatory PDFs, with sources cited. Everything runs on your own hardware: no API keys, no token costs, full privacy.
+
+**How it works:** VLM-indexed PDFs in Qdrant + a DuckDB warehouse, exposed through an MCP server and driven by a LangGraph agent on a local Ollama model. Fully observable (LangSmith) and containerized.
 
 ![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
@@ -37,8 +39,8 @@ flowchart LR
 | UI | `langgraph dev` → LangGraph Studio | chat, streaming, tool-call + state inspection |
 | Memory | `AsyncSqliteSaver` + `AsyncSqliteStore` → `data/agent_checkpoints.sqlite` | checkpoints per `thread_id`; `remember` tool writes durable per-user facts |
 | Tools | `MCPServer` (mcp 2.x), thin `ClientSession` in graph.py | stdio for dev, `streamable-http` in containers |
-| Warehouse | DuckDB `companies_house_entities` | 5,695,206 rows, read-only, SELECT-guarded |
-| Vector DB | Qdrant (Docker, named volume) | 627 chunks, bge-small-en-v1.5 (384-d, cosine) |
+| Warehouse | DuckDB `companies_house_entities` | 5,695,206 rows, read-only, SELECT-guarded + `enable_external_access=false` |
+| Vector DB | Qdrant (Docker, named volume) | 627 chunks, **hybrid** dense bge-small + BM25 sparse, RRF fusion |
 | Indexing | docling VLM pipeline (granite_docling) | + HybridChunker, fastembed, uuid5 point IDs |
 | Observability | LangSmith | auto-tracing via env vars; `aevaluate` harness |
 
@@ -50,10 +52,13 @@ flowchart LR
 ├── langgraph.json            # `langgraph dev` graph spec → Studio UI
 ├── requirements.txt          # pinned app deps
 ├── scripts/
-│   ├── build_warehouse.py    # CSV snapshot → DuckDB warehouse
-│   ├── index_pdfs.py         # docling VLM → chunks → Qdrant (+workarounds, see below)
-│   ├── eval_agent.py         # LangSmith eval harness (dataset + 3 evaluators)
+│   ├── build_warehouse.py    # CSV snapshot → DuckDB warehouse (CH_CSV_GLOB override)
+│   ├── bootstrap_sample_data.py  # tiny sample CSV + PDFs — runnable without real data
+│   ├── index_pdfs.py         # docling VLM → chunks → Qdrant dense+sparse (+workarounds)
+│   ├── migrate_hybrid.py     # dense-only collection → dense+BM25 hybrid (no re-VLM)
+│   ├── eval_agent.py         # LangSmith eval harness (21 cases + 3 evaluators)
 │   └── explore_csv.py        # CSV exploration
+├── tests/test_sql_guard.py   # SQL guard unit tests (write/DDL/file-access blocked)
 ├── src/
 │   ├── agent/graph.py        # LangGraph agent, thin mcp 2.x client, memory, chat loop
 │   └── mcp_server/mcp_server.py  # MCPServer — 3 tools
@@ -74,6 +79,11 @@ docker compose up -d
 
 # 2. Index PDFs → Qdrant (one-time, ~20 min VLM pass)
 .venv/bin/python scripts/index_pdfs.py
+
+# --- no real data? bootstrap a tiny sample instead of steps 1-2 ---
+.venv/bin/python scripts/bootstrap_sample_data.py
+CH_CSV_GLOB='data/companies_house/sample-companies.csv' .venv/bin/python scripts/build_warehouse.py
+# (point index_pdfs.py's PDFS list at the generated sample PDFs)
 
 # 3. Run the agent — host-side, tools over HTTP
 MCP_HTTP_URL=http://localhost:8000/mcp .venv/bin/python src/agent/graph.py "your question"
@@ -116,7 +126,7 @@ Copy `.env` with the `LANGCHAIN_*` block — tracing activates automatically onc
 .venv/bin/python scripts/eval_agent.py
 ```
 
-Creates/uses the `finance-agent-golden` dataset (6 cases) and runs `aevaluate` with three evaluators: `right_tool` (expected MCP tool called), `answer_contains` (required facts in answer), `judge_faithful` (qwen3:14b grades whether the answer is supported by tool outputs — judged against tool-call args + results). Each run becomes an experiment in LangSmith, comparable side-by-side on the dataset view.
+Creates/uses the `finance-agent-golden` dataset (21 cases, dedupe-aware) and runs `aevaluate` with three evaluators: `right_tool` (expected MCP tool called), `answer_contains` (required facts in answer), `judge_faithful` (an LLM grades whether the answer is supported by tool outputs — judged against tool-call args + results). Judge defaults to qwen3:14b; set `JUDGE_MODEL` to a different local model to avoid self-grading bias. Each run becomes an experiment in LangSmith, comparable side-by-side on the dataset view.
 
 ![LangSmith experiment results — right_tool 6/6, judge_faithful catching real retrieval + faithfulness misses](docs/langsmith-eval-results.png)
 
@@ -133,9 +143,27 @@ Creates/uses the `finance-agent-golden` dataset (6 cases) and runs `aevaluate` w
 - **SQL guard is not a sandbox**: keyword blacklist blocks writes/DDL but DuckDB file functions (`read_csv`, `glob`, `EXPORT`) are still callable inside SELECT. `read_only=True` protects the DB, not the filesystem. Personal-use acceptable.
 - **LangSmith keys are region-locked**: org on `aws.smith.langchain.com` → keys only work against `aws.api.smith.langchain.com`. 403 ≠ bad key — check the endpoint first.
 
+## Production path (what a funded build would swap)
+
+Same architecture — money changes *who owns each box*, not the agent core:
+
+| Your stack | Company build | Why |
+|---|---|---|
+| Ollama + qwen3:14b | Claude/GPT via API (or vLLM on GPU nodes if self-hosting) | Tool-call quality + no GPU babysitting |
+| DuckDB file | Postgres/Snowflake/BigQuery (+ dbt for transforms) | Concurrent users, row-level security |
+| Docker-compose Qdrant | Qdrant Cloud / Pinecone (or managed Elastic) | HA, backups, no volume babysitting |
+| docling on your M-chip | LlamaParse / Azure Document Intelligence / Reducto — GPU workers behind a queue | Throughput + no monkeypatching someone else's bug |
+| `index_pdfs.py` script | Airflow/Dagster/Prefect DAG on a schedule | Retries, alerts, lineage |
+| SQLite memory | Postgres checkpointer + Redis cache | Multi-replica, real TTL |
+| `graph.py` + CLI | FastAPI service (SSE streaming) + agent-chat-ui /React frontend | Real users |
+| `AGENT_USER_ID` env | JWT auth → `sub` claim namespaces memory + tenant-scoped vector namespaces | Security, GDPR delete |
+| eval script run by hand | CI gate: `aevaluate` on PR, scores must not regress | The eval harness is already the industry pattern — just enforced |
+| `langgraph dev` | LangGraph Platform (hosted deployment) or plain K8s | `langgraph.json` is already production-shaped |
+| LangSmith Cloud | same | Already the enterprise choice |
+
 ## Known limitations
 
-- **Lexical lookups miss** — "section 1.15"-style queries don't surface well under bge-small semantic search (evals caught this reproducibly).
+- ~~Lexical lookups miss~~ **fixed**: dense+BM25 hybrid retrieval (RRF fusion, `migrate_hybrid.py`) — "section 1.15" now returns the correct passage (was the eval's top finding; the eval→fix→re-eval loop worked end-to-end).
 - **14B model pads answers** — occasional unsupported details on mixed questions (`judge_faithful` catches them).
 - **No real auth on the MCP HTTP endpoint** — it's a local tool.
 - **`langgraph dev` memory is separate** — the platform supplies its own in-memory store; `remember` facts saved via the CLI's SQLite store don't appear in Studio sessions (and vice versa).

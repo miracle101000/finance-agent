@@ -88,17 +88,36 @@ def main():
     client = QdrantClient(url="http://localhost:6333")
     COLLECTION_NAME = "companies_house_docs"
 
+    SPARSE_MODEL_ID = "Qdrant/bm25"
+
     if not client.collection_exists(COLLECTION_NAME):
         client.create_collection(
             collection_name=COLLECTION_NAME,
-            vectors_config=models.VectorParams(
-                size=client.get_embedding_size(EMBED_MODEL_ID),
-                distance=models.Distance.COSINE,
-            ),
+            vectors_config={
+                "dense": models.VectorParams(
+                    size=client.get_embedding_size(EMBED_MODEL_ID),
+                    distance=models.Distance.COSINE,
+                )
+            },
+            sparse_vectors_config={
+                "sparse": models.SparseVectorParams(modifier=models.Modifier.IDF)
+            },
         )
 
-    # Wrap in a Qdrant Document
-    vectors = [models.Document(text=t, model=EMBED_MODEL_ID) for t in all_texts]
+    # Dense + sparse vectors per chunk — the search tool fuses them with RRF.
+    from fastembed import SparseTextEmbedding, TextEmbedding
+
+    dense = TextEmbedding(EMBED_MODEL_ID)
+    sparse = SparseTextEmbedding(SPARSE_MODEL_ID)
+    vectors = [
+        {
+            "dense": d.tolist(),
+            "sparse": models.SparseVector(
+                indices=s.indices.tolist(), values=s.values.tolist()
+            ),
+        }
+        for d, s in zip(dense.embed(all_texts), sparse.embed(all_texts))
+    ]
     payloads = [{"document": t, **m} for t, m in zip(all_texts, all_metas)]
     ids = [
         str(
@@ -110,14 +129,14 @@ def main():
         for i, (t, m) in enumerate(zip(all_texts, all_metas))
     ]
 
-    client.upload_collection(
+    client.upsert(
         collection_name=COLLECTION_NAME,
-        vectors=vectors,
-        payload=payloads,
-        ids=ids,
-        batch_size=64,
-        parallel=2,
+        points=[
+            models.PointStruct(id=i, vector=v, payload=p)
+            for i, v, p in zip(ids, vectors, payloads)
+        ],
     )
+    print(f"indexed {len(ids)} chunks into '{COLLECTION_NAME}' (dense+sparse)")
 
 
 if __name__ == "__main__":

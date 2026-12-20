@@ -1,7 +1,10 @@
 """Eval harness: runs the agent over a golden dataset and scores each run in
-LangSmith with programmatic checks + an LLM judge (qwen3:14b).
+LangSmith with programmatic checks + an LLM judge.
 
 Requires `ollama serve` running and LANGCHAIN_* vars set (loads .env itself).
+Judge model defaults to qwen3:14b — override with JUDGE_MODEL (e.g. pull
+`llama3.1:8b` and set JUDGE_MODEL=llama3.1:8b so the judge isn't the same
+model as the agent).
 
 Run: .venv/bin/python scripts/eval_agent.py
 Results: printed as an experiment URL; inspect in LangSmith UI.
@@ -9,6 +12,7 @@ Results: printed as an experiment URL; inspect in LangSmith UI.
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from uuid import uuid4
@@ -86,9 +90,132 @@ CASES = [
             "must_contain": [],
         },
     },
+    # --- anchored to verified warehouse numbers ---
+    {
+        "inputs": {"question": "How many companies are active?"},
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["5,196,281"],
+        },
+    },
+    {
+        "inputs": {
+            "question": "How many active companies are headquartered in Manchester?"
+        },
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["99,468"],
+        },
+    },
+    {
+        "inputs": {"question": "How many Private Limited Companies exist?"},
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["5,266,286"],
+        },
+    },
+    {
+        "inputs": {"question": "How many Limited Liability Partnerships are registered?"},
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["49,596"],
+        },
+    },
+    {
+        "inputs": {"question": "How many Limited Partnerships are on the register?"},
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["61,319"],
+        },
+    },
+    {
+        "inputs": {"question": "How many company names end with LIMITED?"},
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["2,602,066"],
+        },
+    },
+    {
+        "inputs": {"question": "How many companies were incorporated in 2024?"},
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["446,795"],
+        },
+    },
+    {
+        "inputs": {"question": "How many companies are registered in Scotland?"},
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["203,860"],
+        },
+    },
+    {
+        "inputs": {"question": "How many companies are in Glasgow?"},
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["75,312"],
+        },
+    },
+    {
+        "inputs": {
+            "question": "What is the most common SIC code on the register and "
+            "how many companies use it?"
+        },
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["287,065"],
+        },
+    },
+    {
+        "inputs": {"question": "Which city has the most registered companies?"},
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["LONDON"],
+        },
+    },
+    {
+        "inputs": {
+            "question": "How many companies have no post town recorded?"
+        },
+        "outputs": {
+            "expected_tools": ["query_companies_sql"],
+            "must_contain": ["94,927"],
+        },
+    },
+    # --- document search (hybrid retrieval makes the lexical case passable) ---
+    {
+        "inputs": {
+            "question": "According to the documents, what does section 1.15 "
+            "require companies to disclose?"
+        },
+        "outputs": {
+            "expected_tools": ["search_companies_house_docs"],
+            "must_contain": ["financial instrument"],
+        },
+    },
+    {
+        "inputs": {
+            "question": "Search the documents for information about "
+            "financial instruments held by Companies House"
+        },
+        "outputs": {
+            "expected_tools": ["search_companies_house_docs"],
+            "must_contain": [],
+        },
+    },
+    {
+        "inputs": {
+            "question": "Describe the structure of the companies table"
+        },
+        "outputs": {
+            "expected_tools": ["inspect_companies_schema"],
+            "must_contain": ["siccodesictext_1"],
+        },
+    },
 ]
 
-JUDGE = ChatOllama(model="qwen3:14b", temperature=0, format="json")
+JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "qwen3:14b")
+JUDGE = ChatOllama(model=JUDGE_MODEL, temperature=0, format="json")
 
 JUDGE_PROMPT = """\
 You are grading an AI analyst's answer. Judge ONLY whether the answer is
@@ -194,14 +321,22 @@ async def main() -> None:
                 dataset_name=DATASET_NAME,
                 description="Golden eval set for the UK regtech agent",
             )
+        except LangSmithConflictError:
+            dataset = client.read_dataset(dataset_name=DATASET_NAME)
+
+        # Dedupe-aware: only add cases whose question isn't already in the set.
+        existing = {
+            e.inputs.get("question")
+            for e in client.list_examples(dataset_id=dataset.id)
+        }
+        new_cases = [c for c in CASES if c["inputs"]["question"] not in existing]
+        if new_cases:
             client.create_examples(
                 dataset_id=dataset.id,
-                inputs=[c["inputs"] for c in CASES],
-                outputs=[c["outputs"] for c in CASES],
+                inputs=[c["inputs"] for c in new_cases],
+                outputs=[c["outputs"] for c in new_cases],
             )
-            print(f"Created dataset '{DATASET_NAME}' with {len(CASES)} examples")
-        except LangSmithConflictError:
-            print(f"Dataset '{DATASET_NAME}' already exists — reusing it")
+        print(f"Dataset '{DATASET_NAME}': {len(existing)} existing, {len(new_cases)} added")
 
         try:
             results = await aevaluate(
