@@ -9,6 +9,7 @@
 ![Qdrant](https://img.shields.io/badge/Qdrant-1.20.4-DC244C?style=for-the-badge&logo=qdrant&logoColor=white)
 ![Ollama](https://img.shields.io/badge/Ollama-qwen3%3A14b-000000?style=for-the-badge&logo=ollama&logoColor=white)
 ![DuckDB](https://img.shields.io/badge/DuckDB-2.0.1-FFF000?style=for-the-badge&logo=duckdb&logoColor=black)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.168-009688?style=for-the-badge&logo=fastapi&logoColor=white)
 ![LangChain](https://img.shields.io/badge/LangChain-1.7-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-1.3-FF6B4A?style=for-the-badge&logo=langgraph&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-2.4-000000?style=for-the-badge&logo=modelcontextprotocol&logoColor=white)
