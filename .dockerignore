@@ -1,0 +1,7 @@
+.env
+.venv/
+data/
+__pycache__/
+*.pyc
+.git/
+scripts/eval_agent.py

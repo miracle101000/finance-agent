@@ -1,0 +1,51 @@
+name: finance-agent
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.4
+    container_name: qdrant
+    ports:
+      - "6333:6333" # REST
+      - "6334:6334" # gRPC
+    volumes:
+      - qdrant_storage:/qdrant/storage
+    restart: unless-stopped
+
+  mcp-server:
+    build: .
+    container_name: mcp-server
+    ports:
+      - "8000:8000"
+    environment:
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8000"
+      QDRANT_URL: http://qdrant:6333
+      DUCKDB_PATH: /app/data/processed/uk_regtech.duckdb
+    volumes:
+      - ./data:/app/data:ro # duckdb file + any other data assets
+    depends_on:
+      - qdrant
+    restart: unless-stopped
+
+  # Interactive agent over HTTP MCP — run with:
+  #   docker compose --profile cli run --rm agent
+  agent:
+    build: .
+    profiles: ["cli"]
+    stdin_open: true
+    tty: true
+    entrypoint: ["python", "src/agent/graph.py"] # extra args → question argv
+    env_file: .env
+    environment:
+      MCP_HTTP_URL: http://mcp-server:8000/mcp
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # needed on Linux; no-op on Mac
+    volumes:
+      - ./data:/app/data # checkpoints persist across container runs
+    depends_on:
+      - mcp-server
+
+volumes:
+  qdrant_storage:
