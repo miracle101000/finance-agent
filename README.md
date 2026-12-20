@@ -9,7 +9,7 @@ A local-first agentic stack over UK Companies House data: VLM-indexed PDFs in Qd
 ![DuckDB](https://img.shields.io/badge/DuckDB-2.0.1-FFF000?style=for-the-badge&logo=duckdb&logoColor=black)
 ![LangChain](https://img.shields.io/badge/LangChain-1.7-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-1.3-FF6B4A?style=for-the-badge&logo=langgraph&logoColor=white)
-![MCP](https://img.shields.io/badge/MCP-1.30-000000?style=for-the-badge&logo=modelcontextprotocol&logoColor=white)
+![MCP](https://img.shields.io/badge/MCP-2.4-000000?style=for-the-badge&logo=modelcontextprotocol&logoColor=white)
 ![LangSmith](https://img.shields.io/badge/LangSmith-evals-1C3C3C?style=for-the-badge)
 ![SQLite](https://img.shields.io/badge/SQLite-memory-003B57?style=for-the-badge&logo=sqlite&logoColor=white)
 ![Hugging%20Face](https://img.shields.io/badge/Embeddings-bge--small-FFD21E?style=for-the-badge&logo=huggingface&logoColor=black)
@@ -19,22 +19,24 @@ A local-first agentic stack over UK Companies House data: VLM-indexed PDFs in Qd
 ```mermaid
 flowchart LR
     U[User] --> G[graph.py<br>LangGraph agent]
+    ST[LangGraph Studio<br>langgraph dev] --> G
     G -->|ChatOllama| O[Ollama<br>qwen3:14b]
-    G -->|stdio or<br>streamable-http| M[mcp_server.py<br>FastMCP]
+    G -->|stdio or<br>streamable-http| M[mcp_server.py<br>MCPServer]
     M -->|inspect / SQL| D[(DuckDB<br>5.7M entities)]
     M -->|semantic search| Q[(Qdrant<br>627 chunks)]
     PDF[PDFs] --> I[index_pdfs.py<br>docling VLM] --> Q
     CSV[Companies House<br>snapshot CSVs] --> B[build_warehouse.py] --> D
-    G -.->|AsyncSqliteSaver| S[(SQLite<br>memory)]
+    G -.->|checkpoints +<br>long-term memory| S[(SQLite<br>saver + store)]
     G -.->|traces + evals| L[LangSmith<br>AWS US]
 ```
 
 | Layer | Tech | Notes |
 |---|---|---|
 | LLM | `qwen3:14b` via Ollama | Proper tool_calls; runs native (Metal GPU) |
-| Agent | LangChain `create_agent` + LangGraph | `recover_tool_call` middleware rescues bare-JSON calls |
-| Memory | `AsyncSqliteSaver` → `data/agent_checkpoints.sqlite` | Survives restarts; `thread_id` = conversation |
-| Tools | FastMCP server | stdio for dev, `streamable-http` in containers |
+| Agent | LangChain `create_agent` + LangGraph | `inject_memory_and_recover` middleware rescues bare-JSON calls |
+| UI | `langgraph dev` → LangGraph Studio | chat, streaming, tool-call + state inspection |
+| Memory | `AsyncSqliteSaver` + `AsyncSqliteStore` → `data/agent_checkpoints.sqlite` | checkpoints per `thread_id`; `remember` tool writes durable per-user facts |
+| Tools | `MCPServer` (mcp 2.x), thin `ClientSession` in graph.py | stdio for dev, `streamable-http` in containers |
 | Warehouse | DuckDB `companies_house_entities` | 5,695,206 rows, read-only, SELECT-guarded |
 | Vector DB | Qdrant (Docker, named volume) | 627 chunks, bge-small-en-v1.5 (384-d, cosine) |
 | Indexing | docling VLM pipeline (granite_docling) | + HybridChunker, fastembed, uuid5 point IDs |
@@ -45,6 +47,7 @@ flowchart LR
 ```
 ├── docker-compose.yml        # qdrant + mcp-server (+ agent profile)
 ├── Dockerfile                # app image (server or agent via entrypoint)
+├── langgraph.json            # `langgraph dev` graph spec → Studio UI
 ├── requirements.txt          # pinned app deps
 ├── scripts/
 │   ├── build_warehouse.py    # CSV snapshot → DuckDB warehouse
@@ -52,8 +55,8 @@ flowchart LR
 │   ├── eval_agent.py         # LangSmith eval harness (dataset + 3 evaluators)
 │   └── explore_csv.py        # CSV exploration
 ├── src/
-│   ├── agent/graph.py        # LangGraph agent, MCP client, checkpointer, chat loop
-│   └── mcp_server/mcp_server.py  # FastMCP server — 3 tools
+│   ├── agent/graph.py        # LangGraph agent, thin mcp 2.x client, memory, chat loop
+│   └── mcp_server/mcp_server.py  # MCPServer — 3 tools
 └── data/
     ├── pdfs/                 # source PDFs for indexing
     ├── companies_house/      # source CSV snapshot
@@ -80,6 +83,11 @@ MCP_HTTP_URL=http://localhost:8000/mcp .venv/bin/python src/agent/graph.py "your
 
 # …or fully containerized
 docker compose --profile cli run --rm agent "your question"
+
+# 4. Chat UI — dev server + hosted Studio frontend
+pip install "langgraph-cli[inmem]"
+.venv/bin/langgraph dev --no-browser --port 2024
+# then open: https://aws.smith.langchain.com/studio/?baseUrl=http://127.0.0.1:2024
 ```
 
 Interactive chat: run `graph.py` with no args → prompt loop, empty line quits. Memory persists per `thread_id` ("cli" by default).
@@ -98,6 +106,7 @@ Interactive chat: run `graph.py` with no args → prompt loop, empty line quits.
 | `QDRANT_URL` | `http://localhost:6333` | `http://qdrant:6333` inside compose |
 | `DUCKDB_PATH` | `data/processed/uk_regtech.duckdb` | warehouse location |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | set to `http://host.docker.internal:11434` in-container |
+| `AGENT_USER_ID` | `local-user` | namespaces long-term memory (`("memories", user_id)`) |
 
 Copy `.env` with the `LANGCHAIN_*` block — tracing activates automatically once the key is set.
 
@@ -118,8 +127,9 @@ Creates/uses the `finance-agent-golden` dataset (6 cases) and runs `aevaluate` w
 - **`index_pdfs.py` monkeypatch**: granite_docling emits degenerate bboxes (`t==b` zero-area and `l>r` inverted) that crash `ImageRef.from_pil`/`crop` — upstream bug [docling#2763](https://github.com/docling-project/docling/issues/2763), fix PR still open. The script patches `Image.crop` + `ImageRef.from_pil` to tolerate them; remove when upstream ships.
 - **`if __name__ == "__main__"` is required** in `index_pdfs.py`: `upload_collection(parallel=2)` spawns workers on macOS that re-import `__main__` — unguarded code re-ran the whole 20-min conversion per worker.
 - **Point IDs are `uuid5`** — deterministic, so re-indexing upserts rather than duplicates.
-- **`recover_tool_call` middleware**: qwen2.5-coder emitted tool calls as bare JSON content; the middleware converts them into real `tool_calls`. Unneeded on qwen3 but kept as a safety net.
-- **Checkpointer lifecycle**: use `AsyncSqliteSaver.from_conn_string(...)` as a context manager — an unclosed aiosqlite connection orphans a non-daemon thread and hangs interpreter shutdown.
+- **`inject_memory_and_recover` middleware**: does two jobs per model call — injects stored user facts (`store.asearch` over `("memories", user_id)`) into the system message, and rescues bare-JSON tool calls (a qwen2.5-coder quirk, kept as safety net).
+- **mcp 2.x, no adapter**: `FastMCP` was removed in mcp 2.x → server uses `MCPServer` (`run(transport=..., host=..., port=...)` for HTTP). `langchain-mcp-adapters` pins `mcp<2` so `graph.py` uses a thin `ClientSession` wrapper instead — persistent session per process, JSON-schema → pydantic `args_schema` per tool. This also unblocks `langgraph dev` (`langgraph-api` requires `mcp>=2.3`).
+- **Checkpointer/session lifecycle**: use `AsyncSqliteSaver.from_conn_string(...)` as a context manager — an unclosed aiosqlite connection orphans a non-daemon thread and hangs interpreter shutdown. Same for the MCP session: `close_mcp_session()` in `main()`'s `finally` — an unclosed `AsyncExitStack` leaves anyio tasks pending and `asyncio.run` never returns.
 - **SQL guard is not a sandbox**: keyword blacklist blocks writes/DDL but DuckDB file functions (`read_csv`, `glob`, `EXPORT`) are still callable inside SELECT. `read_only=True` protects the DB, not the filesystem. Personal-use acceptable.
 - **LangSmith keys are region-locked**: org on `aws.smith.langchain.com` → keys only work against `aws.api.smith.langchain.com`. 403 ≠ bad key — check the endpoint first.
 
@@ -128,4 +138,6 @@ Creates/uses the `finance-agent-golden` dataset (6 cases) and runs `aevaluate` w
 - **Lexical lookups miss** — "section 1.15"-style queries don't surface well under bge-small semantic search (evals caught this reproducibly).
 - **14B model pads answers** — occasional unsupported details on mixed questions (`judge_faithful` catches them).
 - **No real auth on the MCP HTTP endpoint** — it's a local tool.
+- **`langgraph dev` memory is separate** — the platform supplies its own in-memory store; `remember` facts saved via the CLI's SQLite store don't appear in Studio sessions (and vice versa).
+- **Chainlit was dropped** — it pins `mcp<2.0.0` (conflicts with the 2.x migration) and its static-asset serving crashes on Python 3.14 regardless.
 - **`indexed_vectors_count: 0`** in Qdrant is normal — HNSW builds above 10k points.

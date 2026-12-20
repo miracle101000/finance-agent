@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,12 +17,15 @@ from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.agents.middleware import wrap_model_call
 from langchain_core.messages import AIMessage, SystemMessage
-from langchain_core.tools import tool
-from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_core.tools import StructuredTool, tool
 from langchain_ollama import ChatOllama
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.config import get_store
 from langgraph.store.sqlite.aio import AsyncSqliteStore
+from mcp.client.session import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.streamable_http import streamable_http_client
+from pydantic import create_model
 
 load_dotenv()
 
@@ -43,16 +47,63 @@ across conversations. Never store transient task details.
 
 Ground your answers in tool results and cite the sources (columns, filenames, pages)."""
 
-if MCP_HTTP_URL := os.environ.get("MCP_HTTP_URL"):
-    _connection = {"transport": "streamable_http", "url": MCP_HTTP_URL}
-else:
-    _connection = {
-        "transport": "stdio",
-        "command": sys.executable,
-        "args": [str(MCP_SERVER_PATH)],
+_mcp_stack: AsyncExitStack | None = None
+_mcp_session: ClientSession | None = None
+
+
+async def _get_mcp_session() -> ClientSession:
+    """One persistent MCP session per process — stdio subprocess or HTTP."""
+    global _mcp_stack, _mcp_session
+    if _mcp_session is not None:
+        return _mcp_session
+    stack = AsyncExitStack()
+    if url := os.environ.get("MCP_HTTP_URL"):
+        read, write, *_ = await stack.enter_async_context(streamable_http_client(url))
+    else:
+        params = StdioServerParameters(command=sys.executable, args=[str(MCP_SERVER_PATH)])
+        read, write = await stack.enter_async_context(stdio_client(params))
+    session = await stack.enter_async_context(ClientSession(read, write))
+    await session.initialize()
+    _mcp_stack, _mcp_session = stack, session
+    return session
+
+
+async def close_mcp_session() -> None:
+    """Shut down the MCP session — required for clean interpreter exit."""
+    global _mcp_stack, _mcp_session
+    if _mcp_stack is not None:
+        await _mcp_stack.aclose()
+        _mcp_stack = _mcp_session = None
+
+
+_JSON_TYPES = {
+    "string": str, "integer": int, "number": float,
+    "boolean": bool, "array": list, "object": dict,
+}
+
+
+def _wrap_mcp_tool(session: ClientSession, t) -> StructuredTool:
+    """Adapt one MCP tool (from session.list_tools) to a LangChain tool."""
+    schema = getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {}
+    required = set(schema.get("required", ()))
+    fields = {
+        prop: (_JSON_TYPES.get(spec.get("type"), str),
+               ... if prop in required else spec.get("default"))
+        for prop, spec in schema.get("properties", {}).items()
     }
 
-mcp_client = MultiServerMCPClient({"uk-regtech": _connection})
+    async def _call(**kwargs):
+        result = await session.call_tool(t.name, kwargs)
+        return "\n".join(
+            getattr(block, "text", None) or str(block) for block in result.content
+        )
+
+    return StructuredTool.from_function(
+        coroutine=_call,
+        name=t.name,
+        description=t.description or "",
+        args_schema=create_model(f"{t.name}_args", **fields),
+    )
 
 
 @tool
@@ -62,21 +113,30 @@ async def remember(fact: str) -> str:
     Use for stable details (name, company, role, preferences, goals) —
     not for transient task state, which the conversation already carries.
     """
-    store = get_store()
+    try:
+        store = get_store()
+    except Exception:
+        return "Memory store unavailable — fact not saved."
     await store.aput(MEM_NS, key=uuid4().hex, value={"fact": fact})
     return f"Remembered: {fact}"
 
 
-async def build_graph(checkpointer: AsyncSqliteSaver, store: AsyncSqliteStore):
-    """Load MCP tools and compile the agent graph."""
-    tools = await mcp_client.get_tools()
+async def build_graph(checkpointer=None, store=None):
+    """Load MCP tools and compile the agent graph.
+
+    checkpointer/store are None under `langgraph dev` — the platform
+    supplies its own persistence."""
+    session = await _get_mcp_session()
+    tools = [_wrap_mcp_tool(session, t) for t in (await session.list_tools()).tools]
     tool_names = {t.name for t in tools}
 
     @wrap_model_call
     async def inject_memory_and_recover(request, handler):
         # Long-term memory: inject stored facts for this user into the system
         # message so the model sees them every turn.
-        mems = await request.runtime.store.asearch(MEM_NS, limit=20)
+        mems = []
+        if store := getattr(request.runtime, "store", None):
+            mems = await store.asearch(MEM_NS, limit=20)
         if mems:
             block = "Known about this user (long-term memory):\n" + "\n".join(
                 f"- {m.value['fact']}" for m in mems
@@ -138,6 +198,11 @@ async def build_graph(checkpointer: AsyncSqliteSaver, store: AsyncSqliteStore):
     )
 
 
+async def make_graph(config=None):
+    """`langgraph dev` entrypoint — the platform supplies store + checkpointer."""
+    return await build_graph()
+
+
 async def main() -> None:
     # The context manager closes the aiosqlite connection on exit; leaving it
     # open orphans a non-daemon worker thread and hangs interpreter shutdown.
@@ -145,26 +210,29 @@ async def main() -> None:
                AsyncSqliteStore.from_conn_string(str(CHECKPOINT_DB)) as store:
         await checkpointer.setup()
         await store.setup()
-        graph = await build_graph(checkpointer, store)
-        # Same thread_id = same conversation; checkpointer restores history each turn.
-        config = {"configurable": {"thread_id": "cli", "user_id": USER_ID}}
+        try:
+            graph = await build_graph(checkpointer, store)
+            # Same thread_id = same conversation; checkpointer restores history each turn.
+            config = {"configurable": {"thread_id": "cli", "user_id": USER_ID}}
 
-        async def ask(question: str) -> None:
-            async for event in graph.astream(
-                {"messages": [("user", question)]},
-                config=config,
-                stream_mode="values",
-            ):
-                event["messages"][-1].pretty_print()
+            async def ask(question: str) -> None:
+                async for event in graph.astream(
+                    {"messages": [("user", question)]},
+                    config=config,
+                    stream_mode="values",
+                ):
+                    event["messages"][-1].pretty_print()
 
-        question = " ".join(sys.argv[1:]).strip()
-        if question:
-            await ask(question)
-            return
+            question = " ".join(sys.argv[1:]).strip()
+            if question:
+                await ask(question)
+                return
 
-        print("Ask a question (empty line to quit):")
-        while question := input("> ").strip():
-            await ask(question)
+            print("Ask a question (empty line to quit):")
+            while question := input("> ").strip():
+                await ask(question)
+        finally:
+            await close_mcp_session()
 
 
 if __name__ == "__main__":

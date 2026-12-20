@@ -3,14 +3,10 @@ import re
 from pathlib import Path
 
 import duckdb
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from qdrant_client import QdrantClient, models
 
-mcp = FastMCP(
-    "uk-regtech-compliance-mcp",
-    host=os.environ.get("MCP_HOST", "127.0.0.1"),
-    port=int(os.environ.get("MCP_PORT", "8000")),
-)
+mcp = MCPServer("uk-regtech-compliance-mcp")
 
 DB_PATH = Path(
     os.environ.get(
@@ -125,5 +121,10 @@ def search_companies_house_docs(query: str, top_k: int = 4) -> str:
 if __name__ == "__main__":
     transport = os.environ.get("MCP_TRANSPORT", "stdio")
     if transport == "streamable-http":
-        mcp.settings.host = "0.0.0.0"
-    mcp.run(transport=transport)
+        mcp.run(
+            transport="streamable-http",
+            host=os.environ.get("MCP_HOST", "0.0.0.0"),
+            port=int(os.environ.get("MCP_PORT", "8000")),
+        )
+    else:
+        mcp.run(transport="stdio")

@@ -25,7 +25,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver  # noqa: E402
 
 load_dotenv(PROJECT_ROOT / ".env")
 
-from graph import CHECKPOINT_DB, build_graph  # noqa: E402
+from graph import CHECKPOINT_DB, build_graph, close_mcp_session  # noqa: E402
 
 DATASET_NAME = "finance-agent-golden"
 
@@ -203,15 +203,18 @@ async def main() -> None:
         except LangSmithConflictError:
             print(f"Dataset '{DATASET_NAME}' already exists — reusing it")
 
-        results = await aevaluate(
-            target,
-            data=DATASET_NAME,
-            evaluators=[right_tool, answer_contains, judge_faithful],
-            experiment_prefix="finance-agent-eval",
-            max_concurrency=1,  # one local model — keep calls serial
-            client=client,
-        )
-        print("\nExperiment:", results.experiment_name)
+        try:
+            results = await aevaluate(
+                target,
+                data=DATASET_NAME,
+                evaluators=[right_tool, answer_contains, judge_faithful],
+                experiment_prefix="finance-agent-eval",
+                max_concurrency=1,  # one local model — keep calls serial
+                client=client,
+            )
+            print("\nExperiment:", results.experiment_name)
+        finally:
+            await close_mcp_session()
 
 
 if __name__ == "__main__":

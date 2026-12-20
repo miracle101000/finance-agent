@@ -1,0 +1,8 @@
+{
+  "python_version": "3.14",
+  "dependencies": ["./requirements.txt"],
+  "graphs": {
+    "agent": "./src/agent/graph.py:make_graph"
+  },
+  "env": ".env"
+}

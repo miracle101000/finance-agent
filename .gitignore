@@ -3,3 +3,6 @@
 __pycache__/
 *.pyc
 data/
+.langgraph_api/
+.chainlit/
+chainlit.md
