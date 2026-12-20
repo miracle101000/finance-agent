@@ -213,7 +213,10 @@ async def main() -> None:
         try:
             graph = await build_graph(checkpointer, store)
             # Same thread_id = same conversation; checkpointer restores history each turn.
-            config = {"configurable": {"thread_id": "cli", "user_id": USER_ID}}
+            config = {"configurable": {
+                "thread_id": os.environ.get("AGENT_THREAD_ID", "cli"),
+                "user_id": USER_ID,
+            }}
 
             async def ask(question: str) -> None:
                 async for event in graph.astream(

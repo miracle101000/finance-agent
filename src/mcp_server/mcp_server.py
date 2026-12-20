@@ -15,7 +15,8 @@ DB_PATH = Path(
     )
 )
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
-COLLECTION_NAME = "companies_house_docs"
+# Queries go through the alias so blue-green re-index swaps are transparent.
+COLLECTION_NAME = "companies_house_docs-live"
 TABLE_NAME = "companies_house_entities"
 EMBED_MODEL_ID = "BAAI/bge-small-en-v1.5"
 SPARSE_MODEL_ID = "Qdrant/bm25"
@@ -103,6 +104,22 @@ def search_companies_house_docs(query: str, top_k: int = 4) -> str:
         _sparse_model = SparseTextEmbedding(SPARSE_MODEL_ID)
     q_sparse = next(iter(_sparse_model.embed([query])))
 
+    # Explicit section refs ("1.15") get an exact-match hard filter: BM25
+    # tokenizes "1.15" into terms shared with "1.1", "7.1" etc., so lexical
+    # rank alone can't isolate the cited section in a numbered document.
+    section_refs = re.findall(r"\b\d+\.\d+\b", query)
+    query_filter = (
+        models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="section_refs", match=models.MatchAny(any=section_refs)
+                )
+            ]
+        )
+        if section_refs
+        else None
+    )
+
     hits = qdrant.query_points(
         collection_name=COLLECTION_NAME,
         prefetch=[
@@ -121,6 +138,7 @@ def search_companies_house_docs(query: str, top_k: int = 4) -> str:
             ),
         ],
         query=models.FusionQuery(fusion=models.Fusion.RRF),
+        query_filter=query_filter,
         limit=top_k,
     ).points
 

@@ -54,7 +54,9 @@ flowchart LR
 ├── scripts/
 │   ├── build_warehouse.py    # CSV snapshot → DuckDB warehouse (CH_CSV_GLOB override)
 │   ├── bootstrap_sample_data.py  # tiny sample CSV + PDFs — runnable without real data
-│   ├── index_pdfs.py         # docling VLM → chunks → Qdrant dense+sparse (+workarounds)
+│   ├── indexing.py           # shared pipeline: convert/chunk/embed/upsert + gate
+│   ├── index_pdfs.py         # fresh index → live collection (thin wrapper)
+│   ├── sync_index.py         # re-indexing pipeline — incremental + blue-green
 │   ├── migrate_hybrid.py     # dense-only collection → dense+BM25 hybrid (no re-VLM)
 │   ├── eval_agent.py         # LangSmith eval harness (21 cases + 3 evaluators)
 │   └── explore_csv.py        # CSV exploration
@@ -80,16 +82,22 @@ docker compose up -d
 # 2. Index PDFs → Qdrant (one-time, ~20 min VLM pass)
 .venv/bin/python scripts/index_pdfs.py
 
+# keep the index fresh (change detection + deletion, no re-VLM):
+.venv/bin/python scripts/sync_index.py            # incremental: new/changed/deleted
+.venv/bin/python scripts/sync_index.py --rebuild  # blue-green: gated alias swap
+
 # --- no real data? bootstrap a tiny sample instead of steps 1-2 ---
 .venv/bin/python scripts/bootstrap_sample_data.py
 CH_CSV_GLOB='data/companies_house/sample-companies.csv' .venv/bin/python scripts/build_warehouse.py
-# (point index_pdfs.py's PDFS list at the generated sample PDFs)
+# (point indexing.py's DEFAULT_PDFS at the generated sample PDFs)
 
 # 3. Run the agent — host-side, tools over HTTP
 MCP_HTTP_URL=http://localhost:8000/mcp .venv/bin/python src/agent/graph.py "your question"
 
 # …or default stdio mode (spawns the server per session)
 .venv/bin/python src/agent/graph.py "your question"
+# (AGENT_THREAD_ID=<name> picks a separate conversation thread —
+#  fresh threads prevent checkpointed history serving stale answers)
 
 # …or fully containerized
 docker compose --profile cli run --rm agent "your question"
@@ -117,6 +125,9 @@ Interactive chat: run `graph.py` with no args → prompt loop, empty line quits.
 | `DUCKDB_PATH` | `data/processed/uk_regtech.duckdb` | warehouse location |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | set to `http://host.docker.internal:11434` in-container |
 | `AGENT_USER_ID` | `local-user` | namespaces long-term memory (`("memories", user_id)`) |
+| `AGENT_THREAD_ID` | `cli` | conversation thread — a fresh id starts clean history (demos, tests) |
+| `JUDGE_MODEL` | `qwen3:14b` | eval judge model — set a different local model to reduce self-grading bias |
+| `CH_CSV_GLOB` | real CH snapshot glob | `build_warehouse.py` source override (used by `bootstrap_sample_data.py` flow) |
 
 Copy `.env` with the `LANGCHAIN_*` block — tracing activates automatically once the key is set.
 
@@ -128,19 +139,18 @@ Copy `.env` with the `LANGCHAIN_*` block — tracing activates automatically onc
 
 Creates/uses the `finance-agent-golden` dataset (21 cases, dedupe-aware) and runs `aevaluate` with three evaluators: `right_tool` (expected MCP tool called), `answer_contains` (required facts in answer), `judge_faithful` (an LLM grades whether the answer is supported by tool outputs — judged against tool-call args + results). Judge defaults to qwen3:14b; set `JUDGE_MODEL` to a different local model to avoid self-grading bias. Each run becomes an experiment in LangSmith, comparable side-by-side on the dataset view.
 
-![LangSmith experiment results — right_tool 6/6, judge_faithful catching real retrieval + faithfulness misses](docs/langsmith-eval-results.png)
+![LangSmith experiment results — tool selection perfect, judge catching real retrieval + faithfulness misses](docs/langsmith-eval-results.png)
 
-*Experiment `finance-agent-eval-c0a22752`: tool selection is perfect; the two red cells are real findings — a lexical-lookup retrieval miss on "section 1.15" and a faithfulness flag on a padded mixed answer.*
+*Earlier 6-case experiment `finance-agent-eval-c0a22752` (screenshot): perfect tool selection, two red cells — the "section 1.15" retrieval miss and a faithfulness flag on a padded answer. The 21-case re-run after the hybrid + `section_refs` fixes keeps `right_tool` at 21/21.*
 
 ## Implementation notes / gotchas
 
 - **`index_pdfs.py` monkeypatch**: granite_docling emits degenerate bboxes (`t==b` zero-area and `l>r` inverted) that crash `ImageRef.from_pil`/`crop` — upstream bug [docling#2763](https://github.com/docling-project/docling/issues/2763), fix PR still open. The script patches `Image.crop` + `ImageRef.from_pil` to tolerate them; remove when upstream ships.
-- **`if __name__ == "__main__"` is required** in `index_pdfs.py`: `upload_collection(parallel=2)` spawns workers on macOS that re-import `__main__` — unguarded code re-ran the whole 20-min conversion per worker.
-- **Point IDs are `uuid5`** — deterministic, so re-indexing upserts rather than duplicates.
+- **Point IDs are `uuid5`** — deterministic, so re-indexing upserts rather than duplicates (this is what makes `sync_index.py` safe to re-run).
 - **`inject_memory_and_recover` middleware**: does two jobs per model call — injects stored user facts (`store.asearch` over `("memories", user_id)`) into the system message, and rescues bare-JSON tool calls (a qwen2.5-coder quirk, kept as safety net).
 - **mcp 2.x, no adapter**: `FastMCP` was removed in mcp 2.x → server uses `MCPServer` (`run(transport=..., host=..., port=...)` for HTTP). `langchain-mcp-adapters` pins `mcp<2` so `graph.py` uses a thin `ClientSession` wrapper instead — persistent session per process, JSON-schema → pydantic `args_schema` per tool. This also unblocks `langgraph dev` (`langgraph-api` requires `mcp>=2.3`).
 - **Checkpointer/session lifecycle**: use `AsyncSqliteSaver.from_conn_string(...)` as a context manager — an unclosed aiosqlite connection orphans a non-daemon thread and hangs interpreter shutdown. Same for the MCP session: `close_mcp_session()` in `main()`'s `finally` — an unclosed `AsyncExitStack` leaves anyio tasks pending and `asyncio.run` never returns.
-- **SQL guard is not a sandbox**: keyword blacklist blocks writes/DDL but DuckDB file functions (`read_csv`, `glob`, `EXPORT`) are still callable inside SELECT. `read_only=True` protects the DB, not the filesystem. Personal-use acceptable.
+- **SQL guard is layered, not a sandbox**: keyword blacklist (writes/DDL) + `read_only=True` + `enable_external_access=false` (blocks `read_csv`/`glob`/`EXPORT` file functions at the engine). Fine for a personal local tool; a hostile multi-tenant deployment would want a real query parser/allowlist.
 - **LangSmith keys are region-locked**: org on `aws.smith.langchain.com` → keys only work against `aws.api.smith.langchain.com`. 403 ≠ bad key — check the endpoint first.
 
 ## Production path (what a funded build would swap)
@@ -153,9 +163,9 @@ Same architecture — money changes *who owns each box*, not the agent core:
 | DuckDB file | Postgres/Snowflake/BigQuery (+ dbt for transforms) | Concurrent users, row-level security |
 | Docker-compose Qdrant | Qdrant Cloud / Pinecone (or managed Elastic) | HA, backups, no volume babysitting |
 | docling on your M-chip | LlamaParse / Azure Document Intelligence / Reducto — GPU workers behind a queue | Throughput + no monkeypatching someone else's bug |
-| `index_pdfs.py` script | Airflow/Dagster/Prefect DAG on a schedule | Retries, alerts, lineage |
+| `index_pdfs.py` script | `sync_index.py` (incremental + blue-green + gate) → then Airflow/Dagster DAG on a schedule | Manifest-tracked changes, gated swaps, scheduled runs |
 | SQLite memory | Postgres checkpointer + Redis cache | Multi-replica, real TTL |
-| `graph.py` + CLI | FastAPI service (SSE streaming) + agent-chat-ui /React frontend | Real users |
+| `graph.py` + CLI | FastAPI service (SSE streaming) + agent-chat-ui / React frontend | Real users |
 | `AGENT_USER_ID` env | JWT auth → `sub` claim namespaces memory + tenant-scoped vector namespaces | Security, GDPR delete |
 | eval script run by hand | CI gate: `aevaluate` on PR, scores must not regress | The eval harness is already the industry pattern — just enforced |
 | `langgraph dev` | LangGraph Platform (hosted deployment) or plain K8s | `langgraph.json` is already production-shaped |
@@ -163,7 +173,7 @@ Same architecture — money changes *who owns each box*, not the agent core:
 
 ## Known limitations
 
-- ~~Lexical lookups miss~~ **fixed**: dense+BM25 hybrid retrieval (RRF fusion, `migrate_hybrid.py`) — "section 1.15" now returns the correct passage (was the eval's top finding; the eval→fix→re-eval loop worked end-to-end).
+- ~~Lexical lookups miss~~ **fixed in two rounds**: dense+BM25 hybrid (RRF fusion, `migrate_hybrid.py`) improved recall broadly, but the 21-case re-eval showed "section 1.15" *still* missed — BM25 tokenizes "1.15" into terms shared with "1.1"/"7.1"/financial figures. Final fix: `section_refs` keyword field indexed per chunk + hard filter when a query cites a numbered section (`mcp_server.py`). The eval→fix→re-eval loop caught what the first fix couldn't.
 - **14B model pads answers** — occasional unsupported details on mixed questions (`judge_faithful` catches them).
 - **No real auth on the MCP HTTP endpoint** — it's a local tool.
 - **`langgraph dev` memory is separate** — the platform supplies its own in-memory store; `remember` facts saved via the CLI's SQLite store don't appear in Studio sessions (and vice versa).
