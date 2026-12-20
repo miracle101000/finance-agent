@@ -63,6 +63,7 @@ flowchart LR
 ├── tests/test_sql_guard.py   # SQL guard unit tests (write/DDL/file-access blocked)
 ├── src/
 │   ├── agent/graph.py        # LangGraph agent, thin mcp 2.x client, memory, chat loop
+│   ├── agent/api.py          # FastAPI wrapper — /chat + /chat/stream (SSE)
 │   └── mcp_server/mcp_server.py  # MCPServer — 3 tools
 └── data/
     ├── pdfs/                 # source PDFs for indexing
@@ -101,6 +102,12 @@ MCP_HTTP_URL=http://localhost:8000/mcp .venv/bin/python src/agent/graph.py "your
 
 # …or fully containerized
 docker compose --profile cli run --rm agent "your question"
+
+# …or as an HTTP service (FastAPI + SSE streaming)
+.venv/bin/python src/agent/api.py        # serves :8080
+curl -X POST :8080/chat -d '{"question":"...","thread_id":"u1"}' \
+     -H 'Content-Type: application/json'
+# POST /chat/stream streams tool start/end + model tokens over SSE
 
 # 4. Chat UI — dev server + hosted Studio frontend
 pip install "langgraph-cli[inmem]"
@@ -165,7 +172,7 @@ Same architecture — money changes *who owns each box*, not the agent core:
 | docling on your M-chip | LlamaParse / Azure Document Intelligence / Reducto — GPU workers behind a queue | Throughput + no monkeypatching someone else's bug |
 | `index_pdfs.py` script | `sync_index.py` (incremental + blue-green + gate) → then Airflow/Dagster DAG on a schedule | Manifest-tracked changes, gated swaps, scheduled runs |
 | SQLite memory | Postgres checkpointer + Redis cache | Multi-replica, real TTL |
-| `graph.py` + CLI | FastAPI service (SSE streaming) + agent-chat-ui / React frontend | Real users |
+| `graph.py` + CLI | `api.py` (FastAPI + SSE, built) → then agent-chat-ui / React frontend | Real users |
 | `AGENT_USER_ID` env | JWT auth → `sub` claim namespaces memory + tenant-scoped vector namespaces | Security, GDPR delete |
 | eval script run by hand | CI gate: `aevaluate` on PR, scores must not regress | The eval harness is already the industry pattern — just enforced |
 | `langgraph dev` | LangGraph Platform (hosted deployment) or plain K8s | `langgraph.json` is already production-shaped |
