@@ -12,13 +12,15 @@ import os
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.store.sqlite.aio import AsyncSqliteStore
 from pydantic import BaseModel
+from qdrant_client import QdrantClient
 
 from graph import CHECKPOINT_DB, USER_ID, build_graph, close_mcp_session
+from uploads import UploadError, process_upload
 
 
 @asynccontextmanager
@@ -30,6 +32,9 @@ async def lifespan(app: FastAPI):
         await checkpointer.setup()
         await store.setup()
         app.state.graph = await build_graph(checkpointer, store)
+        app.state.qdrant = QdrantClient(
+            url=os.environ.get("QDRANT_URL", "http://localhost:6333")
+        )
         yield
     await close_mcp_session()
 
@@ -78,6 +83,64 @@ async def chat_stream(req: ChatRequest):
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream")
+
+
+@app.post("/chat/upload")
+async def chat_upload(
+    file: UploadFile = File(...),
+    question: str = Form(""),
+    thread_id: str = Form("api"),
+    user_id: str = Form(USER_ID),
+):
+    """Scenarios 1+2: upload a PDF (with or without a question).
+
+    The doc lands in the `user_uploads` quarantine collection — searchable via
+    the `search_uploaded_docs` tool, never mixed with canonical data. With a
+    question the agent can cross-reference it against the warehouse/docs;
+    without one it acknowledges the upload and offers what it can do.
+    """
+    try:
+        result = await process_upload(app.state.qdrant, file, user_id)
+    except UploadError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    if question.strip():
+        msg = (
+            f"User uploaded '{result['filename']}' — it is indexed and "
+            f"searchable via the search_uploaded_docs tool. Question: {question}"
+        )
+    else:
+        msg = (
+            f"The user uploaded a PDF named '{result['filename']}' "
+            f"({result['pages']} pages, {result['chunks']} chunks indexed). "
+            f"No question was given — acknowledge it briefly and offer what "
+            f"you can do: summarize it, answer questions about it, "
+            f"cross-reference it against the companies register, or keep it "
+            f"for later questions."
+        )
+    out = await app.state.graph.ainvoke(
+        {"messages": [("user", msg)]},
+        config={"configurable": {"thread_id": thread_id, "user_id": user_id}},
+    )
+    return {"upload": result, "answer": out["messages"][-1].content}
+
+
+@app.post("/ingest")
+async def ingest(
+    file: UploadFile = File(...),
+    user_id: str = Form(USER_ID),
+):
+    """Scenario 3: permanently add a doc — guarded by the relevance gate.
+
+    Even accepted docs stay in `user_uploads` (tagged, never canonical); a
+    production build would promote to canonical only via human review.
+    """
+    try:
+        return await process_upload(
+            app.state.qdrant, file, user_id, enforce_relevance=True
+        )
+    except UploadError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/healthz")

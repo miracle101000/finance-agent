@@ -64,8 +64,9 @@ flowchart LR
 ├── tests/test_sql_guard.py   # SQL guard unit tests (write/DDL/file-access blocked)
 ├── src/
 │   ├── agent/graph.py        # LangGraph agent, thin mcp 2.x client, memory, chat loop
-│   ├── agent/api.py          # FastAPI wrapper — /chat + /chat/stream (SSE)
-│   └── mcp_server/mcp_server.py  # MCPServer — 3 tools
+│   ├── agent/api.py          # FastAPI wrapper — /chat, /chat/stream, uploads
+│   ├── agent/uploads.py      # PDF upload pipeline — validate/extract/index + gate
+│   └── mcp_server/mcp_server.py  # MCPServer — 4 tools (3 canonical + uploads)
 └── data/
     ├── pdfs/                 # source PDFs for indexing
     ├── companies_house/      # source CSV snapshot
@@ -109,6 +110,11 @@ docker compose --profile cli run --rm agent "your question"
 curl -X POST :8080/chat -d '{"question":"...","thread_id":"u1"}' \
      -H 'Content-Type: application/json'
 # POST /chat/stream streams tool start/end + model tokens over SSE
+
+# document uploads (multipart):
+curl -X POST :8080/chat/upload -F "file=@doc.pdf" -F "question=summarize this"
+curl -X POST :8080/chat/upload -F "file=@doc.pdf"     # no question → ack + offers
+curl -X POST :8080/ingest      -F "file=@doc.pdf"     # permanent add, relevance-gated
 
 # 4. Chat UI — dev server + hosted Studio frontend
 pip install "langgraph-cli[inmem]"
@@ -183,6 +189,7 @@ Same architecture — money changes *who owns each box*, not the agent core:
 
 - ~~Lexical lookups miss~~ **fixed in two rounds**: dense+BM25 hybrid (RRF fusion, `migrate_hybrid.py`) improved recall broadly, but the 21-case re-eval showed "section 1.15" *still* missed — BM25 tokenizes "1.15" into terms shared with "1.1"/"7.1"/financial figures. Final fix: `section_refs` keyword field indexed per chunk + hard filter when a query cites a numbered section (`mcp_server.py`). The eval→fix→re-eval loop caught what the first fix couldn't.
 - **14B model pads answers** — occasional unsupported details on mixed questions (`judge_faithful` catches them).
+- **Uploads are quarantined by design** — user PDFs index into `user_uploads`, never the canonical collection; retrieval marks them "USER UPLOAD"; doc text is treated as untrusted data (prompt-injection surface), and the `/ingest` relevance gate is heuristic — canonical promotion would be a human-review step in production. Validation covers magic bytes, size/page caps, and uuid filenames (no path traversal).
 - **No real auth on the MCP HTTP endpoint** — it's a local tool.
 - **`langgraph dev` memory is separate** — the platform supplies its own in-memory store; `remember` facts saved via the CLI's SQLite store don't appear in Studio sessions (and vice versa).
 - **Chainlit was dropped** — it pins `mcp<2.0.0` (conflicts with the 2.x migration) and its static-asset serving crashes on Python 3.14 regardless.

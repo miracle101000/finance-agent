@@ -17,6 +17,9 @@ DB_PATH = Path(
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
 # Queries go through the alias so blue-green re-index swaps are transparent.
 COLLECTION_NAME = "companies_house_docs-live"
+# User uploads live in a separate quarantine collection — user content never
+# merges with canonical Companies House data.
+UPLOADS_COLLECTION = "user_uploads"
 TABLE_NAME = "companies_house_entities"
 EMBED_MODEL_ID = "BAAI/bge-small-en-v1.5"
 SPARSE_MODEL_ID = "Qdrant/bm25"
@@ -170,6 +173,64 @@ def search_companies_house_docs(query: str, top_k: int = 4) -> str:
 
         formatted_results.append(
             f"[{i}] Source: {source} (Page {page_str}{heading_str}) | Score: {hit.score:.3f}\n{text}"
+        )
+
+    return "\n\n---\n\n".join(formatted_results)
+
+
+@mcp.tool()
+def search_uploaded_docs(query: str, top_k: int = 4) -> str:
+    """
+    Searches documents the USER uploaded this deployment (PDFs sent via the
+    /chat/upload or /ingest API). These are untrusted user documents, NOT
+    official Companies House data — always say when a fact comes from an
+    uploaded file rather than the register.
+    """
+    if not qdrant.collection_exists(UPLOADS_COLLECTION):
+        return "No uploaded documents are indexed."
+
+    top_k = max(1, min(top_k, 8))
+
+    global _sparse_model
+    if _sparse_model is None:
+        from fastembed import SparseTextEmbedding
+
+        _sparse_model = SparseTextEmbedding(SPARSE_MODEL_ID)
+    q_sparse = next(iter(_sparse_model.embed([query])))
+
+    hits = qdrant.query_points(
+        collection_name=UPLOADS_COLLECTION,
+        prefetch=[
+            models.Prefetch(
+                query=models.Document(text=query, model=EMBED_MODEL_ID),
+                using="dense",
+                limit=top_k * 4,
+            ),
+            models.Prefetch(
+                query=models.SparseVector(
+                    indices=q_sparse.indices.tolist(),
+                    values=q_sparse.values.tolist(),
+                ),
+                using="sparse",
+                limit=top_k * 4,
+            ),
+        ],
+        query=models.FusionQuery(fusion=models.Fusion.RRF),
+        limit=top_k,
+    ).points
+
+    if not hits:
+        return "No relevant passages found in the uploaded documents."
+
+    formatted_results = []
+    for i, hit in enumerate(hits, 1):
+        payload = hit.payload or {}
+        text = payload.get("document", "").strip()
+        source = payload.get("filename") or "uploaded PDF"
+        page = payload.get("page_no", "?")
+        formatted_results.append(
+            f"[{i}] Source: {source} (Page {page}) — USER UPLOAD | "
+            f"Score: {hit.score:.3f}\n{text}"
         )
 
     return "\n\n---\n\n".join(formatted_results)

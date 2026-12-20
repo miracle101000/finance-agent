@@ -212,6 +212,27 @@ CASES = [
             "must_contain": ["siccodesictext_1"],
         },
     },
+    # --- user uploads (quarantine path — answers must stay honest when empty) ---
+    {
+        "inputs": {
+            "question": "Search my uploaded document for anything about "
+            "late filing penalties"
+        },
+        "outputs": {
+            "expected_tools": ["search_uploaded_docs"],
+            "must_contain": [],
+        },
+    },
+    {
+        "inputs": {
+            "question": "Cross-reference the company name in my uploaded "
+            "file against the register"
+        },
+        "outputs": {
+            "expected_tools": ["search_uploaded_docs"],
+            "must_contain": [],
+        },
+    },
 ]
 
 JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "qwen3:14b")
